@@ -16,6 +16,10 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      # ==========================================
+      # CHECKOUT
+      # ==========================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -23,17 +27,29 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
+      # ==========================================
+      # SETUP NODE.JS
+      # ==========================================
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           check-latest: true
 
+      # ==========================================
+      # SETUP GO
+      # ==========================================
+
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
           go-version: '1.26.7'
           check-latest: true
+
+      # ==========================================
+      # VERIFY ENVIRONMENT
+      # ==========================================
 
       - name: Verify environment
         run: |
@@ -44,26 +60,44 @@ jobs:
           git --version
           gh --version
 
+      # ==========================================
+      # PREPARE GIT
+      # ==========================================
+
       - name: Prepare Git
         run: |
           set -e
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git fetch origin main >/dev/null 2>&1 || true
           git checkout -B main origin/main
+
           printf "node_modules/\n**/node_modules/\n" >> .git/info/exclude
+
           echo "Git workspace ready."
+
+      # ==========================================
+      # INSTALL OPENCODE
+      # ==========================================
 
       - name: Install OpenCode & start panel (test)
         run: |
           set -e
+
           curl -fsSL https://opencode.ai/install | bash
+
           export PATH="$HOME/.opencode/bin:$PATH"
 
           bash retest.sh > retest.log 2>&1 &
 
           echo "OpenCode:"
           opencode --version
+
+      # ==========================================
+      # INSTALL CLOUDFLARED
+      # ==========================================
 
       - name: Install cloudflared
         run: |
@@ -77,6 +111,11 @@ jobs:
           sudo install /tmp/cloudflared /usr/local/bin/cloudflared
 
           cloudflared --version
+
+      # ==========================================
+      # START OPENCODE WEB UI
+      # PORT 7070
+      # ==========================================
 
       - name: Start OpenCode Web UI
         env:
@@ -105,9 +144,11 @@ jobs:
           READY=0
 
           for i in $(seq 1 60); do
+
             if curl -fsS \
               -u "opencode:${OPENCODE_PASSWORD}" \
               http://127.0.0.1:7070/ > /dev/null 2>&1; then
+
               READY=1
               break
             fi
@@ -133,7 +174,11 @@ jobs:
       # ==========================================
       # CLOUDFLARE QUICK TUNNEL
       # PORT 7070
-      # WITH PUBLIC URL VERIFICATION + AUTO RECOVERY
+      #
+      # 2 VERIFICATION ATTEMPTS
+      # UNLIMITED TUNNEL CREATION
+      # NEVER STOP PREVIOUS TUNNELS
+      # MAXIMUM 5 SECONDS FOR URL DETECTION
       # ==========================================
 
       - name: Start and verify Cloudflare Tunnel
@@ -153,44 +198,50 @@ jobs:
           # TUNNEL CONFIGURATION
           # ==========================================
 
-          CLOUDFLARE_LOG="/tmp/cloudflared-opencode.log"
-          CLOUDFLARE_PID_FILE="/tmp/cloudflared-opencode.pid"
-          CLOUDFLARE_URL_FILE="/tmp/cloudflared-opencode.url"
+          TUNNEL_DIR="/tmp/cloudflare-tunnels"
+          ACTIVE_URL_FILE="/tmp/cloudflare-opencode.url"
+          ACTIVE_PID_FILE="/tmp/cloudflare-opencode.pid"
 
-          rm -f "$CLOUDFLARE_LOG"
-          rm -f "$CLOUDFLARE_PID_FILE"
-          rm -f "$CLOUDFLARE_URL_FILE"
+          mkdir -p "$TUNNEL_DIR"
+
+          touch "$TUNNEL_DIR/created-tunnels.log"
+          touch "$TUNNEL_DIR/all-pids.txt"
 
           # ==========================================
           # SHARED TUNNEL FUNCTIONS
           # ==========================================
 
           cat > /tmp/cloudflare-tunnel-common.sh <<'COMMON'
+
+          TUNNEL_DIR="/tmp/cloudflare-tunnels"
+          ACTIVE_URL_FILE="/tmp/cloudflare-opencode.url"
+          ACTIVE_PID_FILE="/tmp/cloudflare-opencode.pid"
+
           health_check() {
+
             local url="$1"
+            local hostname
             local response
 
-            if [ -z "$url" ]; then
-              return 1
-            fi
+            [ -n "$url" ] || return 1
 
-            # Check public DNS resolution.
-            local hostname="${url#https://}"
+            hostname="${url#https://}"
             hostname="${hostname%%/*}"
 
-            if ! getent ahosts "$hostname" >/dev/null 2>&1; then
-              echo "DNS resolution failed: $hostname" >&2
+            # DNS verification.
+            if ! timeout 2 getent ahosts "$hostname" >/dev/null 2>&1; then
+              echo "DNS verification failed: $hostname" >&2
               return 1
             fi
 
-            # Check the public HTTPS endpoint using OpenCode authentication.
+            # Public HTTPS and authentication verification.
             response=$(
               curl \
                 -sS \
                 -o /dev/null \
                 -w '%{http_code}' \
-                --connect-timeout 10 \
-                --max-time 20 \
+                --connect-timeout 1 \
+                --max-time 3 \
                 -u "opencode:${OPENCODE_PASSWORD}" \
                 "${url}/" 2>/dev/null || true
             )
@@ -199,153 +250,163 @@ jobs:
               2??|3??)
                 return 0
                 ;;
+
               *)
-                echo "Public URL health check failed. HTTP: ${response:-unknown}" >&2
+                echo "HTTPS verification failed: ${response:-unknown}" >&2
                 return 1
                 ;;
             esac
           }
 
-          stop_tunnel() {
-            if [ -f "$CLOUDFLARE_PID_FILE" ]; then
-              local old_pid
-              old_pid="$(cat "$CLOUDFLARE_PID_FILE" 2>/dev/null || true)"
-
-              if [ -n "$old_pid" ]; then
-                echo "Stopping previous Cloudflare tunnel: $old_pid"
-
-                kill "$old_pid" 2>/dev/null || true
-
-                for i in $(seq 1 10); do
-                  if ! kill -0 "$old_pid" 2>/dev/null; then
-                    break
-                  fi
-                  sleep 1
-                done
-
-                if kill -0 "$old_pid" 2>/dev/null; then
-                  kill -9 "$old_pid" 2>/dev/null || true
-                fi
-              fi
-            fi
-
-            rm -f "$CLOUDFLARE_PID_FILE"
-          }
+          # ==========================================
+          # CREATE NEW TUNNEL
+          #
+          # NO OLD TUNNEL IS STOPPED
+          # UNLIMITED RETRIES
+          # ==========================================
 
           start_tunnel() {
-            local attempt
+
+            local attempt=0
             local tunnel_pid
+            local tunnel_log
             local candidate_url
             local ready
+            local tunnel_id
 
-            CLOUDFLARE_URL=""
+            while true; do
 
-            for attempt in 1 2 3 4 5; do
+              attempt=$((attempt + 1))
 
-              stop_tunnel
+              tunnel_id="$(date +%s%N)"
 
-              rm -f "$CLOUDFLARE_LOG"
-              rm -f "$CLOUDFLARE_URL_FILE"
+              tunnel_log="${TUNNEL_DIR}/cloudflared-${tunnel_id}.log"
 
               echo ""
               echo "=========================================="
-              echo "Starting Cloudflare Quick Tunnel"
+              echo "CREATING NEW CLOUDFLARE TUNNEL"
+              echo "Tunnel attempt: ${attempt}"
               echo "Target: 127.0.0.1:7070"
-              echo "Attempt: ${attempt}/5"
               echo "=========================================="
+
+              # Create a new tunnel.
+              # Previous tunnel processes remain untouched.
 
               nohup cloudflared tunnel \
                 --url http://127.0.0.1:7070 \
                 --no-autoupdate \
                 --protocol http2 \
-                > "$CLOUDFLARE_LOG" 2>&1 < /dev/null &
+                > "$tunnel_log" 2>&1 < /dev/null &
 
               tunnel_pid=$!
 
-              echo "$tunnel_pid" > "$CLOUDFLARE_PID_FILE"
+              echo "$tunnel_pid" >> "$TUNNEL_DIR/all-pids.txt"
 
               candidate_url=""
               ready=0
 
-              # Wait for Cloudflare to generate a public URL.
-              for i in $(seq 1 60); do
+              # ======================================
+              # WAIT MAXIMUM 5 SECONDS FOR NEW URL
+              # ======================================
+
+              for i in $(seq 1 10); do
 
                 candidate_url=$(
                   grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' \
-                    "$CLOUDFLARE_LOG" |
+                    "$tunnel_log" |
                   head -n 1 || true
                 )
 
                 if [ -n "$candidate_url" ]; then
-                  echo "Cloudflare URL detected:"
-                  echo "$candidate_url"
                   break
                 fi
 
                 if ! kill -0 "$tunnel_pid" 2>/dev/null; then
-                  echo "Cloudflare process stopped unexpectedly."
+                  echo "New tunnel process stopped."
                   break
                 fi
 
-                sleep 2
+                sleep 0.5
               done
 
-              # Check DNS and public HTTPS before accepting the URL.
+              # Record generated tunnel.
               if [ -n "$candidate_url" ]; then
 
-                echo ""
-                echo "Verifying public Cloudflare URL..."
+                printf '%s | %s | %s\n' \
+                  "$tunnel_pid" \
+                  "$candidate_url" \
+                  "$tunnel_log" \
+                  >> "$TUNNEL_DIR/created-tunnels.log"
 
-                for check in $(seq 1 5); do
+                echo ""
+                echo "New Cloudflare URL:"
+                echo "$candidate_url"
+
+                # ==================================
+                # ONLY 2 VERIFICATION ATTEMPTS
+                # ==================================
+
+                for check in 1 2; do
+
+                  echo ""
+                  echo "Verification attempt ${check}/2..."
 
                   if health_check "$candidate_url"; then
                     ready=1
                     break
                   fi
 
-                  echo "Verification attempt ${check}/30 failed."
-                  sleep 2
+                  echo "Verification ${check}/2 failed."
+
                 done
+
+              else
+
+                echo "No URL generated within 5 seconds."
+
               fi
+
+              # ======================================
+              # SUCCESSFUL TUNNEL
+              # ======================================
 
               if [ "$ready" -eq 1 ]; then
 
                 CLOUDFLARE_URL="$candidate_url"
 
-                printf '%s\n' "$CLOUDFLARE_URL" > "$CLOUDFLARE_URL_FILE"
+                printf '%s\n' "$CLOUDFLARE_URL" > "$ACTIVE_URL_FILE"
+                printf '%s\n' "$tunnel_pid" > "$ACTIVE_PID_FILE"
 
                 echo ""
                 echo "=========================================="
                 echo "CLOUDFLARE TUNNEL VERIFIED"
                 echo "=========================================="
-                echo "$CLOUDFLARE_URL"
+                echo "URL: $CLOUDFLARE_URL"
+                echo "PID: $tunnel_pid"
                 echo "Target: 127.0.0.1:7070"
                 echo "DNS: OK"
                 echo "HTTPS: OK"
-                echo "OpenCode authentication: OK"
+                echo "Authentication: OK"
                 echo "=========================================="
 
                 return 0
               fi
 
+              # ======================================
+              # FAILURE
+              #
+              # DO NOT STOP THE FAILED TUNNEL
+              # CREATE ANOTHER ONE IMMEDIATELY
+              # ======================================
+
               echo ""
-              echo "Cloudflare tunnel verification failed."
-              echo "Stopping this tunnel and trying another."
+              echo "Tunnel verification failed."
+              echo "Keeping previous tunnel running."
+              echo "Creating another tunnel..."
 
-              cat "$CLOUDFLARE_LOG" || true
-
-              stop_tunnel
-
-              if [ "$attempt" -lt 5 ]; then
-                local wait_time=$((attempt * 15))
-                echo "Retrying in ${wait_time} seconds..."
-                sleep "$wait_time"
-              fi
             done
-
-            echo "ERROR: Could not start a verified Cloudflare tunnel."
-            return 1
           }
+
           COMMON
 
           source /tmp/cloudflare-tunnel-common.sh
@@ -354,14 +415,12 @@ jobs:
           # INITIAL TUNNEL START
           # ==========================================
 
-          if ! start_tunnel; then
-            exit 1
-          fi
+          start_tunnel
 
           echo "CLOUDFLARE_URL=${CLOUDFLARE_URL}" >> "$GITHUB_ENV"
 
           # ==========================================
-          # INITIAL GITHUB SUMMARY
+          # GITHUB SUMMARY
           # ==========================================
 
           {
@@ -371,17 +430,19 @@ jobs:
             echo "|---|---|---|---|"
             echo "| Cloudflare Quick Tunnel | 7070 | ${CLOUDFLARE_URL} | Verified |"
             echo ""
-            echo "**OpenCode:** Running"
-            echo ""
             echo "**Authentication username:** opencode"
             echo ""
             echo "**Authentication password:** Configured through GitHub Secrets."
             echo ""
-            echo "**DNS:** Verified"
+            echo "**Verification attempts:** 2 per tunnel"
             echo ""
-            echo "**HTTPS:** Verified"
+            echo "**URL detection wait:** Maximum 5 seconds per tunnel"
             echo ""
-            echo "Automatic tunnel recovery is enabled."
+            echo "**Tunnel creation:** Unlimited retries"
+            echo ""
+            echo "**Previous tunnels:** Never stopped automatically"
+            echo ""
+            echo "**Automatic recovery:** Enabled"
           } >> "$GITHUB_STEP_SUMMARY"
 
           # ==========================================
@@ -402,18 +463,25 @@ jobs:
 
           while true; do
 
-            sleep 20
+            # Check every 5 seconds.
+            sleep 5
 
-            CURRENT_URL="$(cat "$CLOUDFLARE_URL_FILE" 2>/dev/null || true)"
-            CURRENT_PID="$(cat "$CLOUDFLARE_PID_FILE" 2>/dev/null || true)"
+            CURRENT_URL="$(cat "$ACTIVE_URL_FILE" 2>/dev/null || true)"
+            CURRENT_PID="$(cat "$ACTIVE_PID_FILE" 2>/dev/null || true)"
 
-            # Check whether the tunnel process is still alive.
+            # ========================================
+            # CHECK TUNNEL PROCESS
+            # ========================================
+
             if [ -z "$CURRENT_PID" ] || ! kill -0 "$CURRENT_PID" 2>/dev/null; then
 
-              echo "Cloudflare tunnel process is not running."
-              FAILURES=3
+              echo "Current tunnel process is unavailable."
+              FAILURES=2
 
-            # Check public DNS and HTTPS.
+            # ========================================
+            # CHECK PUBLIC CONNECTION
+            # ========================================
+
             elif health_check "$CURRENT_URL"; then
 
               if [ "$FAILURES" -gt 0 ]; then
@@ -427,28 +495,27 @@ jobs:
 
               FAILURES=$((FAILURES + 1))
 
-              echo "Cloudflare health check failed: ${FAILURES}/3"
+              echo "Tunnel health failure: ${FAILURES}/2"
 
             fi
 
-            # ==========================================
-            # RESTART AFTER THREE CONSECUTIVE FAILURES
-            # ==========================================
+            # ========================================
+            # CREATE NEW TUNNEL AFTER 2 FAILURES
+            # ========================================
 
-            if [ "$FAILURES" -ge 3 ]; then
+            if [ "$FAILURES" -ge 2 ]; then
 
               echo ""
               echo "=========================================="
-              echo "CLOUDFLARE TUNNEL UNHEALTHY"
-              echo "Restarting tunnel..."
+              echo "CURRENT TUNNEL UNHEALTHY"
+              echo "Creating replacement tunnel..."
+              echo "Previous tunnels remain running."
               echo "=========================================="
-
-              stop_tunnel
 
               if start_tunnel; then
 
                 echo ""
-                echo "Cloudflare tunnel successfully recovered."
+                echo "New tunnel successfully verified."
                 echo "New URL: $CLOUDFLARE_URL"
 
                 {
@@ -459,20 +526,13 @@ jobs:
                   echo "|---|---|---|---|"
                   echo "| Cloudflare Quick Tunnel | 7070 | ${CLOUDFLARE_URL} | Recovered |"
                   echo ""
-                  echo "The previous URL was replaced automatically."
+                  echo "Previous tunnels were not stopped."
                 } >> "$GITHUB_STEP_SUMMARY"
 
-                FAILURES=0
-
-              else
-
-                echo "ERROR: Cloudflare recovery attempt failed."
-                echo "The watchdog will try again."
-
-                FAILURES=0
-                sleep 30
-
               fi
+
+              FAILURES=0
+
             fi
 
           done
@@ -480,11 +540,15 @@ jobs:
 
           chmod +x /tmp/cloudflare-watchdog.sh
 
-          # Start watchdog in background.
+          # ==========================================
+          # START WATCHDOG
+          # ==========================================
+
           nohup /tmp/cloudflare-watchdog.sh \
             > /tmp/cloudflare-watchdog.log 2>&1 < /dev/null &
 
           WATCHDOG_PID=$!
+
           echo "$WATCHDOG_PID" > /tmp/cloudflare-watchdog.pid
 
           echo ""
@@ -493,8 +557,11 @@ jobs:
           echo "=========================================="
           echo "URL: ${CLOUDFLARE_URL}"
           echo "Local target: http://127.0.0.1:7070"
-          echo "Watchdog PID: ${WATCHDOG_PID}"
-          echo "Automatic recovery: Enabled"
+          echo "Verification: 2 attempts"
+          echo "URL detection wait: Maximum 5 seconds"
+          echo "Tunnel creation: Unlimited retries"
+          echo "Old tunnels: Kept running"
+          echo "Watchdog interval: 5 seconds"
           echo "=========================================="
 
       # ==========================================
@@ -512,11 +579,13 @@ jobs:
           END_TIME=$((START_TIME + 21000))
 
           publish_release() {
+
             local assets=("$@")
 
             if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
 
               if [ "${#assets[@]}" -gt 0 ]; then
+
                 gh release create \
                   "$RELEASE_TAG" \
                   "${assets[@]}" \
@@ -524,24 +593,29 @@ jobs:
                   --title "$RELEASE_TITLE" \
                   --generate-notes \
                   >/dev/null 2>&1 || true
+
               else
+
                 gh release create \
                   "$RELEASE_TAG" \
                   --target "$(git rev-parse HEAD)" \
                   --title "$RELEASE_TITLE" \
                   --generate-notes \
                   >/dev/null 2>&1 || true
+
               fi
 
               return 0
             fi
 
             if [ "${#assets[@]}" -gt 0 ]; then
+
               gh release upload \
                 "$RELEASE_TAG" \
                 "${assets[@]}" \
                 --clobber \
                 >/dev/null 2>&1 || true
+
             fi
 
             gh release edit \
@@ -552,12 +626,15 @@ jobs:
           }
 
           collect_release_assets() {
+
             RELEASE_ASSETS=()
 
             while IFS= read -r FILE; do
+
               if [ -f "$FILE" ]; then
                 RELEASE_ASSETS+=("$FILE")
               fi
+
             done < <(
               git diff \
                 --cached \
@@ -572,6 +649,7 @@ jobs:
           }
 
           commit_local_changes() {
+
             git add -A >/dev/null 2>&1 || true
 
             git reset -- \
@@ -593,6 +671,7 @@ jobs:
           }
 
           push_with_retry() {
+
             for ATTEMPT in $(seq 1 10); do
 
               if git push origin main:main >/dev/null 2>&1; then
@@ -601,17 +680,20 @@ jobs:
 
               git fetch origin main >/dev/null 2>&1 || true
 
-              git rebase --autostash origin/main >/dev/null 2>&1
-
-              if [ "$?" -ne 0 ]; then
+              if ! git rebase --autostash origin/main >/dev/null 2>&1; then
                 git rebase --abort >/dev/null 2>&1 || true
               fi
 
               sleep 2
+
             done
 
             return 1
           }
+
+          # ==========================================
+          # MAIN MONITOR LOOP
+          # ==========================================
 
           while true; do
 
@@ -647,17 +729,21 @@ jobs:
                 :
 
               elif git merge-base --is-ancestor origin/main HEAD >/dev/null 2>&1; then
+
                 push_with_retry || true
 
               elif git merge-base --is-ancestor HEAD origin/main >/dev/null 2>&1; then
+
                 git reset --hard origin/main >/dev/null 2>&1 || true
 
               else
+
                 if ! git rebase --autostash origin/main >/dev/null 2>&1; then
                   git rebase --abort >/dev/null 2>&1 || true
                 else
                   push_with_retry || true
                 fi
+
               fi
 
             fi
@@ -678,6 +764,9 @@ jobs:
           RELEASE_TITLE: KS Release
         continue-on-error: true
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git fetch origin main >/dev/null 2>&1 || true
 
           git status \
@@ -689,6 +778,74 @@ jobs:
             /tmp/final-status.txt \
             > /tmp/final-status-clean.txt 2>/dev/null || true
 
+          # ==========================================
+          # COMMIT PENDING CHANGES
+          # ==========================================
+
           if [ -s /tmp/final-status-clean.txt ]; then
 
-            git 
+            git add -A >/dev/null 2>&1 || true
+
+            git reset -- \
+              ':(glob)node_modules/**' \
+              ':(glob)**/node_modules/**' \
+              >/dev/null 2>&1 || true
+
+            if ! git diff --cached --quiet; then
+              git commit -m "Final auto sync changes" >/dev/null 2>&1 || true
+            fi
+
+          fi
+
+          # ==========================================
+          # PUSH FINAL CHANGES
+          # ==========================================
+
+          for ATTEMPT in $(seq 1 10); do
+
+            if git push origin main:main >/dev/null 2>&1; then
+              echo "Final repository push successful."
+              break
+            fi
+
+            git fetch origin main >/dev/null 2>&1 || true
+
+            if ! git rebase --autostash origin/main >/dev/null 2>&1; then
+              git rebase --abort >/dev/null 2>&1 || true
+            fi
+
+            sleep 2
+
+          done
+
+          # ==========================================
+          # UPDATE RELEASE
+          # ==========================================
+
+          if [ -n "${GH_TOKEN:-}" ]; then
+
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+
+              gh release edit \
+                "$RELEASE_TAG" \
+                --title "$RELEASE_TITLE" \
+                --target "$(git rev-parse HEAD)" \
+                >/dev/null 2>&1 || true
+
+            else
+
+              gh release create \
+                "$RELEASE_TAG" \
+                --target "$(git rev-parse HEAD)" \
+                --title "$RELEASE_TITLE" \
+                --generate-notes \
+                >/dev/null 2>&1 || true
+
+            fi
+
+          fi
+
+          echo ""
+          echo "=========================================="
+          echo "KS AGENT FINAL REPOSITORY CHECK COMPLETE"
+          echo "=========================================="
