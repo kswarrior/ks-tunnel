@@ -1,45 +1,694 @@
-name: KS Tunnel Testing
+name: KS Agent
 
 on:
   workflow_dispatch:
 
+concurrency:
+  group: ks-panel-testing-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
-      # Step 1: Checkout the repository
       - name: Checkout repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: true
 
-      # Step 2: Install cloudflared
-      - name: Download and install cloudflared
-        run: |
-          echo "Downloading cloudflared..."
-          curl -L -o cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x cloudflared
-          sudo mv cloudflared /usr/local/bin/
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          check-latest: true
 
-      # Step 3: Install cloudflared service with your token
-      - name: Install cloudflared service
-        run: |
-          sudo cloudflared service install eyJhIjoiZTJkZjY3MDI5ZWZlZTBmY2JhM2ExMjNjN2VmNTcxNTAiLCJ0IjoiMGQ2Yzk5YjQtMGUzZC00NzEyLWFmNDctNzM0MGU5YTEyOGE3IiwicyI6IlkyVTNOelV5WmpBdFl6SmpOeTAwTjJZMExUbGpNMk10T0dJelltRmtOREk1T1dOaCJ9
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.7'
+          check-latest: true
 
-      # Step 4: Download, seed, and launch kspanel
-      - name: Setup and Launch kspanel
+      - name: Verify environment
         run: |
-          echo "Downloading kspanel..."
-          curl -L -o ks-tunnel "https://huggingface.co/buckets/kswarrior/opencode-storage/resolve/ks-tunnel/release/ks-tunnel?download=true"
-          chmod +x ks-tunnel
-      
-          ./ks-tunnel --port 8080
-          
-          echo "Waiting 5 seconds for initialization logs..."
-          sleep 25
+          set -e
+          node --version
+          npm --version
+          go version
+          git --version
+          gh --version
 
-      # FIXED TMATE INSTALL / KS SSH
-      - name: KS SSH
+      - name: Prepare Git
         run: |
-          curl -sSf https://ks-ssh.pages.dev/get.sh | sh -s -- run --port 3030 --url ks-panel-testing || true
-          sleep 3637363
-          
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main >/dev/null 2>&1 || true
+          git checkout -B main origin/main
+          printf "node_modules/\n**/node_modules/\n" >> .git/info/exclude
+          echo "Git workspace ready."
+
+      - name: Install OpenCode & start panel (test)
+        run: |
+          set -e
+          curl -fsSL https://opencode.ai/install | bash
+          export PATH="$HOME/.opencode/bin:$PATH"
+
+          bash retest.sh > retest.log 2>&1 &
+
+          echo "OpenCode:"
+          opencode --version
+
+      - name: Install cloudflared
+        run: |
+          set -e
+
+          curl -fL \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o /tmp/cloudflared
+
+          chmod +x /tmp/cloudflared
+          sudo install /tmp/cloudflared /usr/local/bin/cloudflared
+
+          cloudflared --version
+
+      - name: Start OpenCode Web UI
+        env:
+          OPENCODE_PASSWORD: ${{ secrets.OPENCODE_PASSWORD }}
+        run: |
+          set -e
+
+          if [ -z "${OPENCODE_PASSWORD:-}" ]; then
+            echo "ERROR: OPENCODE_PASSWORD secret is missing."
+            exit 1
+          fi
+
+          rm -f /tmp/opencode.log
+          rm -f /tmp/opencode.pid
+
+          export PATH="$HOME/.opencode/bin:$PATH"
+
+          nohup opencode serve \
+            --port 7070 \
+            --hostname 0.0.0.0 \
+            > /tmp/opencode.log 2>&1 &
+
+          OPENCODE_PID=$!
+          echo "$OPENCODE_PID" > /tmp/opencode.pid
+
+          READY=0
+
+          for i in $(seq 1 60); do
+            if curl -fsS \
+              -u "opencode:${OPENCODE_PASSWORD}" \
+              http://127.0.0.1:7070/ > /dev/null 2>&1; then
+              READY=1
+              break
+            fi
+
+            if ! kill -0 "$OPENCODE_PID" 2>/dev/null; then
+              echo "OpenCode stopped unexpectedly."
+              cat /tmp/opencode.log
+              exit 1
+            fi
+
+            sleep 2
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "OpenCode Web UI did not become ready."
+            cat /tmp/opencode.log
+            exit 1
+          fi
+
+          echo "OpenCode server is running on port 7070."
+          echo "Authentication enabled."
+
+      # ==========================================
+      # CLOUDFLARE QUICK TUNNEL
+      # PORT 7070
+      # WITH PUBLIC URL VERIFICATION + AUTO RECOVERY
+      # ==========================================
+
+      - name: Start and verify Cloudflare Tunnel
+        env:
+          OPENCODE_PASSWORD: ${{ secrets.OPENCODE_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${OPENCODE_PASSWORD:-}" ]; then
+            echo "ERROR: OPENCODE_PASSWORD secret is missing."
+            exit 1
+          fi
+
+          export OPENCODE_PASSWORD
+
+          # ==========================================
+          # TUNNEL CONFIGURATION
+          # ==========================================
+
+          CLOUDFLARE_LOG="/tmp/cloudflared-opencode.log"
+          CLOUDFLARE_PID_FILE="/tmp/cloudflared-opencode.pid"
+          CLOUDFLARE_URL_FILE="/tmp/cloudflared-opencode.url"
+
+          rm -f "$CLOUDFLARE_LOG"
+          rm -f "$CLOUDFLARE_PID_FILE"
+          rm -f "$CLOUDFLARE_URL_FILE"
+
+          # ==========================================
+          # SHARED TUNNEL FUNCTIONS
+          # ==========================================
+
+          cat > /tmp/cloudflare-tunnel-common.sh <<'COMMON'
+          health_check() {
+            local url="$1"
+            local response
+
+            if [ -z "$url" ]; then
+              return 1
+            fi
+
+            # Check public DNS resolution.
+            local hostname="${url#https://}"
+            hostname="${hostname%%/*}"
+
+            if ! getent ahosts "$hostname" >/dev/null 2>&1; then
+              echo "DNS resolution failed: $hostname" >&2
+              return 1
+            fi
+
+            # Check the public HTTPS endpoint using OpenCode authentication.
+            response=$(
+              curl \
+                -sS \
+                -o /dev/null \
+                -w '%{http_code}' \
+                --connect-timeout 10 \
+                --max-time 20 \
+                -u "opencode:${OPENCODE_PASSWORD}" \
+                "${url}/" 2>/dev/null || true
+            )
+
+            case "$response" in
+              2??|3??)
+                return 0
+                ;;
+              *)
+                echo "Public URL health check failed. HTTP: ${response:-unknown}" >&2
+                return 1
+                ;;
+            esac
+          }
+
+          stop_tunnel() {
+            if [ -f "$CLOUDFLARE_PID_FILE" ]; then
+              local old_pid
+              old_pid="$(cat "$CLOUDFLARE_PID_FILE" 2>/dev/null || true)"
+
+              if [ -n "$old_pid" ]; then
+                echo "Stopping previous Cloudflare tunnel: $old_pid"
+
+                kill "$old_pid" 2>/dev/null || true
+
+                for i in $(seq 1 10); do
+                  if ! kill -0 "$old_pid" 2>/dev/null; then
+                    break
+                  fi
+                  sleep 1
+                done
+
+                if kill -0 "$old_pid" 2>/dev/null; then
+                  kill -9 "$old_pid" 2>/dev/null || true
+                fi
+              fi
+            fi
+
+            rm -f "$CLOUDFLARE_PID_FILE"
+          }
+
+          start_tunnel() {
+            local attempt
+            local tunnel_pid
+            local candidate_url
+            local ready
+
+            CLOUDFLARE_URL=""
+
+            for attempt in 1 2 3 4 5; do
+
+              stop_tunnel
+
+              rm -f "$CLOUDFLARE_LOG"
+              rm -f "$CLOUDFLARE_URL_FILE"
+
+              echo ""
+              echo "=========================================="
+              echo "Starting Cloudflare Quick Tunnel"
+              echo "Target: 127.0.0.1:7070"
+              echo "Attempt: ${attempt}/5"
+              echo "=========================================="
+
+              nohup cloudflared tunnel \
+                --url http://127.0.0.1:7070 \
+                --no-autoupdate \
+                --protocol http2 \
+                > "$CLOUDFLARE_LOG" 2>&1 < /dev/null &
+
+              tunnel_pid=$!
+
+              echo "$tunnel_pid" > "$CLOUDFLARE_PID_FILE"
+
+              candidate_url=""
+              ready=0
+
+              # Wait for Cloudflare to generate a public URL.
+              for i in $(seq 1 60); do
+
+                candidate_url=$(
+                  grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' \
+                    "$CLOUDFLARE_LOG" |
+                  head -n 1 || true
+                )
+
+                if [ -n "$candidate_url" ]; then
+                  echo "Cloudflare URL detected:"
+                  echo "$candidate_url"
+                  break
+                fi
+
+                if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+                  echo "Cloudflare process stopped unexpectedly."
+                  break
+                fi
+
+                sleep 2
+              done
+
+              # Check DNS and public HTTPS before accepting the URL.
+              if [ -n "$candidate_url" ]; then
+
+                echo ""
+                echo "Verifying public Cloudflare URL..."
+
+                for check in $(seq 1 5); do
+
+                  if health_check "$candidate_url"; then
+                    ready=1
+                    break
+                  fi
+
+                  echo "Verification attempt ${check}/30 failed."
+                  sleep 2
+                done
+              fi
+
+              if [ "$ready" -eq 1 ]; then
+
+                CLOUDFLARE_URL="$candidate_url"
+
+                printf '%s\n' "$CLOUDFLARE_URL" > "$CLOUDFLARE_URL_FILE"
+
+                echo ""
+                echo "=========================================="
+                echo "CLOUDFLARE TUNNEL VERIFIED"
+                echo "=========================================="
+                echo "$CLOUDFLARE_URL"
+                echo "Target: 127.0.0.1:7070"
+                echo "DNS: OK"
+                echo "HTTPS: OK"
+                echo "OpenCode authentication: OK"
+                echo "=========================================="
+
+                return 0
+              fi
+
+              echo ""
+              echo "Cloudflare tunnel verification failed."
+              echo "Stopping this tunnel and trying another."
+
+              cat "$CLOUDFLARE_LOG" || true
+
+              stop_tunnel
+
+              if [ "$attempt" -lt 5 ]; then
+                local wait_time=$((attempt * 15))
+                echo "Retrying in ${wait_time} seconds..."
+                sleep "$wait_time"
+              fi
+            done
+
+            echo "ERROR: Could not start a verified Cloudflare tunnel."
+            return 1
+          }
+          COMMON
+
+          source /tmp/cloudflare-tunnel-common.sh
+
+          # ==========================================
+          # INITIAL TUNNEL START
+          # ==========================================
+
+          if ! start_tunnel; then
+            exit 1
+          fi
+
+          echo "CLOUDFLARE_URL=${CLOUDFLARE_URL}" >> "$GITHUB_ENV"
+
+          # ==========================================
+          # INITIAL GITHUB SUMMARY
+          # ==========================================
+
+          {
+            echo "## KS Agent - Cloudflare Tunnel"
+            echo ""
+            echo "| Provider | Local Port | Public URL | Status |"
+            echo "|---|---|---|---|"
+            echo "| Cloudflare Quick Tunnel | 7070 | ${CLOUDFLARE_URL} | Verified |"
+            echo ""
+            echo "**OpenCode:** Running"
+            echo ""
+            echo "**Authentication username:** opencode"
+            echo ""
+            echo "**Authentication password:** Configured through GitHub Secrets."
+            echo ""
+            echo "**DNS:** Verified"
+            echo ""
+            echo "**HTTPS:** Verified"
+            echo ""
+            echo "Automatic tunnel recovery is enabled."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # ==========================================
+          # CREATE BACKGROUND WATCHDOG
+          # ==========================================
+
+          cat > /tmp/cloudflare-watchdog.sh <<'WATCHDOG'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          export OPENCODE_PASSWORD="${OPENCODE_PASSWORD:-}"
+
+          source /tmp/cloudflare-tunnel-common.sh
+
+          FAILURES=0
+
+          echo "Cloudflare watchdog started."
+
+          while true; do
+
+            sleep 20
+
+            CURRENT_URL="$(cat "$CLOUDFLARE_URL_FILE" 2>/dev/null || true)"
+            CURRENT_PID="$(cat "$CLOUDFLARE_PID_FILE" 2>/dev/null || true)"
+
+            # Check whether the tunnel process is still alive.
+            if [ -z "$CURRENT_PID" ] || ! kill -0 "$CURRENT_PID" 2>/dev/null; then
+
+              echo "Cloudflare tunnel process is not running."
+              FAILURES=3
+
+            # Check public DNS and HTTPS.
+            elif health_check "$CURRENT_URL"; then
+
+              if [ "$FAILURES" -gt 0 ]; then
+                echo "Cloudflare tunnel recovered."
+              fi
+
+              FAILURES=0
+              continue
+
+            else
+
+              FAILURES=$((FAILURES + 1))
+
+              echo "Cloudflare health check failed: ${FAILURES}/3"
+
+            fi
+
+            # ==========================================
+            # RESTART AFTER THREE CONSECUTIVE FAILURES
+            # ==========================================
+
+            if [ "$FAILURES" -ge 3 ]; then
+
+              echo ""
+              echo "=========================================="
+              echo "CLOUDFLARE TUNNEL UNHEALTHY"
+              echo "Restarting tunnel..."
+              echo "=========================================="
+
+              stop_tunnel
+
+              if start_tunnel; then
+
+                echo ""
+                echo "Cloudflare tunnel successfully recovered."
+                echo "New URL: $CLOUDFLARE_URL"
+
+                {
+                  echo ""
+                  echo "### Cloudflare Tunnel Recovered"
+                  echo ""
+                  echo "| Provider | Local Port | New Public URL | Status |"
+                  echo "|---|---|---|---|"
+                  echo "| Cloudflare Quick Tunnel | 7070 | ${CLOUDFLARE_URL} | Recovered |"
+                  echo ""
+                  echo "The previous URL was replaced automatically."
+                } >> "$GITHUB_STEP_SUMMARY"
+
+                FAILURES=0
+
+              else
+
+                echo "ERROR: Cloudflare recovery attempt failed."
+                echo "The watchdog will try again."
+
+                FAILURES=0
+                sleep 30
+
+              fi
+            fi
+
+          done
+          WATCHDOG
+
+          chmod +x /tmp/cloudflare-watchdog.sh
+
+          # Start watchdog in background.
+          nohup /tmp/cloudflare-watchdog.sh \
+            > /tmp/cloudflare-watchdog.log 2>&1 < /dev/null &
+
+          WATCHDOG_PID=$!
+          echo "$WATCHDOG_PID" > /tmp/cloudflare-watchdog.pid
+
+          echo ""
+          echo "=========================================="
+          echo "KS AGENT - CLOUDFLARE PUBLIC TUNNEL"
+          echo "=========================================="
+          echo "URL: ${CLOUDFLARE_URL}"
+          echo "Local target: http://127.0.0.1:7070"
+          echo "Watchdog PID: ${WATCHDOG_PID}"
+          echo "Automatic recovery: Enabled"
+          echo "=========================================="
+
+      # ==========================================
+      # REPOSITORY MONITOR & AUTO SYNC
+      # ==========================================
+
+      - name: Monitor repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ks-release
+          RELEASE_TITLE: KS Release
+        run: |
+          START_TIME=$(date +%s)
+          END_TIME=$((START_TIME + 21000))
+
+          publish_release() {
+            local assets=("$@")
+
+            if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+
+              if [ "${#assets[@]}" -gt 0 ]; then
+                gh release create \
+                  "$RELEASE_TAG" \
+                  "${assets[@]}" \
+                  --target "$(git rev-parse HEAD)" \
+                  --title "$RELEASE_TITLE" \
+                  --generate-notes \
+                  >/dev/null 2>&1 || true
+              else
+                gh release create \
+                  "$RELEASE_TAG" \
+                  --target "$(git rev-parse HEAD)" \
+                  --title "$RELEASE_TITLE" \
+                  --generate-notes \
+                  >/dev/null 2>&1 || true
+              fi
+
+              return 0
+            fi
+
+            if [ "${#assets[@]}" -gt 0 ]; then
+              gh release upload \
+                "$RELEASE_TAG" \
+                "${assets[@]}" \
+                --clobber \
+                >/dev/null 2>&1 || true
+            fi
+
+            gh release edit \
+              "$RELEASE_TAG" \
+              --title "$RELEASE_TITLE" \
+              --target "$(git rev-parse HEAD)" \
+              >/dev/null 2>&1 || true
+          }
+
+          collect_release_assets() {
+            RELEASE_ASSETS=()
+
+            while IFS= read -r FILE; do
+              if [ -f "$FILE" ]; then
+                RELEASE_ASSETS+=("$FILE")
+              fi
+            done < <(
+              git diff \
+                --cached \
+                --name-only \
+                --diff-filter=ACMRT \
+                -- \
+                'release/ksedge/**' \
+                'release/kspanel/**' \
+                'library/**' \
+                2>/dev/null
+            )
+          }
+
+          commit_local_changes() {
+            git add -A >/dev/null 2>&1 || true
+
+            git reset -- \
+              ':(glob)node_modules/**' \
+              ':(glob)**/node_modules/**' \
+              >/dev/null 2>&1 || true
+
+            if git diff --cached --quiet; then
+              return 0
+            fi
+
+            collect_release_assets
+
+            if git commit -m "Auto sync changes" >/dev/null 2>&1; then
+              publish_release "${RELEASE_ASSETS[@]}"
+            fi
+
+            return 0
+          }
+
+          push_with_retry() {
+            for ATTEMPT in $(seq 1 10); do
+
+              if git push origin main:main >/dev/null 2>&1; then
+                return 0
+              fi
+
+              git fetch origin main >/dev/null 2>&1 || true
+
+              git rebase --autostash origin/main >/dev/null 2>&1
+
+              if [ "$?" -ne 0 ]; then
+                git rebase --abort >/dev/null 2>&1 || true
+              fi
+
+              sleep 2
+            done
+
+            return 1
+          }
+
+          while true; do
+
+            CURRENT_TIME=$(date +%s)
+
+            if [ "$CURRENT_TIME" -ge "$END_TIME" ]; then
+              break
+            fi
+
+            git fetch origin main >/dev/null 2>&1 || true
+
+            git status \
+              --porcelain \
+              --untracked-files=all \
+              > /tmp/monitor-status.txt 2>/dev/null || true
+
+            grep -vE '(^|/)(node_modules)(/|$)' \
+              /tmp/monitor-status.txt \
+              > /tmp/monitor-status-clean.txt 2>/dev/null || true
+
+            if [ -s /tmp/monitor-status-clean.txt ]; then
+              commit_local_changes
+            fi
+
+            git fetch origin main >/dev/null 2>&1 || true
+
+            LOCAL_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo "")
+            REMOTE_COMMIT=$(git rev-parse origin/main 2>/dev/null || echo "")
+
+            if [ -n "$LOCAL_COMMIT" ] && [ -n "$REMOTE_COMMIT" ]; then
+
+              if [ "$LOCAL_COMMIT" = "$REMOTE_COMMIT" ]; then
+                :
+
+              elif git merge-base --is-ancestor origin/main HEAD >/dev/null 2>&1; then
+                push_with_retry || true
+
+              elif git merge-base --is-ancestor HEAD origin/main >/dev/null 2>&1; then
+                git reset --hard origin/main >/dev/null 2>&1 || true
+
+              else
+                if ! git rebase --autostash origin/main >/dev/null 2>&1; then
+                  git rebase --abort >/dev/null 2>&1 || true
+                else
+                  push_with_retry || true
+                fi
+              fi
+
+            fi
+
+            sleep 25
+
+          done
+
+      # ==========================================
+      # FINAL REPOSITORY CHECK
+      # ==========================================
+
+      - name: Final repository check
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ks-release
+          RELEASE_TITLE: KS Release
+        continue-on-error: true
+        run: |
+          git fetch origin main >/dev/null 2>&1 || true
+
+          git status \
+            --porcelain \
+            --untracked-files=all \
+            > /tmp/final-status.txt 2>/dev/null || true
+
+          grep -vE '(^|/)(node_modules)(/|$)' \
+            /tmp/final-status.txt \
+            > /tmp/final-status-clean.txt 2>/dev/null || true
+
+          if [ -s /tmp/final-status-clean.txt ]; then
+
+            git 
